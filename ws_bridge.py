@@ -106,9 +106,11 @@ MAX_PLAUSIBLE_SPEED_CMS = 3000.0    # cm/s == 108 km/h. Adjust to match the
 # ═══════════════════════════════════════════════════════════════════════
 # NETWORK CONFIGURATION  ← edit here
 # ═══════════════════════════════════════════════════════════════════════
-UDP_PORT     = 4210
-IMU_UDP_PORT = 4211   # IMU data from tag on RC car
-WS_PORT      = 8001
+UDP_PORT      = 4210
+IMU_UDP_PORT  = 4211   # IMU data from tag on RC car
+WS_PORT       = 8001
+WS_BIND_HOST  = "0.0.0.0"         # binds to all interfaces (accepts localhost + LAN)
+BRIDGE_LAN_IP = "192.168.29.13"   # current Wi-Fi IPv4 (displayed on startup)
 
 # ── IMU / ZUPT constants ──────────────────────────────────────────────
 # ZUPT = Zero Velocity Update: freeze position completely when stationary.
@@ -198,20 +200,24 @@ class MotionGate:
 DJANGO_API_BASE    = 'https://xraceapi.zyberspace.in'
 LAP_API_URL        = f'{DJANGO_API_BASE}/api/record-lap/'
 
-# ── Anchor physical positions in CENTIMETRES ──────────────────────────────
+# ── Anchor physical positions in METRES (matched to 14.64 m × 4.88 m track centered at 0,0) ──
+# Edit ANCHOR_POSITIONS_M in metres; auto-converted to centimetres for internal UWB math.
+ANCHOR_POSITIONS_M = {
+    0: (-7.32, -2.44),
+    1: ( 7.32, -2.44),
+    2: ( 7.32,  2.44),
+    3: (-7.32,  2.44),
+}
 ANCHOR_POSITIONS = {
-    0: (0.00, 0.00),
-    1: (655.00, 0.00),
-    2: (655.00, 920.00),
-    3: (0.00, 920.00),
+    k: (x * 100.0, y * 100.0) for k, (x, y) in ANCHOR_POSITIONS_M.items()
 }
 
-ANCHOR_COUNT = 4
+ANCHOR_COUNT = len(ANCHOR_POSITIONS)
 TAG_COUNT    = 6
 
-# Range validity limits in CENTIMETRES
+# Range validity limits in CENTIMETRES (diagonal of 14.64m × 4.88m is ~1543 cm)
 MIN_RANGE_M = 10.0
-MAX_RANGE_M = 1450.0
+MAX_RANGE_M = 2000.0
 
 # ── Default race / penalty values (overridden by admin_start payload) ──
 TOTAL_LAPS_DEFAULT                     = 10
@@ -804,6 +810,8 @@ def apply_track_data(td: TrackData):
 
 
 current_track = TrackData()
+current_track_glb_url: str = ""
+current_track_name:    str = ""
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1904,6 +1912,8 @@ def build_state(now):
                          attacker_penalty=CAR_COLLISION_ATTACKER_PENALTY,
                          victim_bonus=CAR_COLLISION_VICTIM_BONUS),
         track=current_track.to_dict(),
+        track_glb_url=current_track_glb_url,
+        track_name=current_track_name,
         cars=cars, leaderboard=race_mgr.get_leaderboard(),
         feed=scoring.get_feed(10),
         checkpoint_touches=_serialize_cp_touches(), cp_active_lap=_serialize_cp_active()))
@@ -2125,7 +2135,7 @@ async def broadcast(msg):
 
 
 async def handle_client(ws):
-    global race_armed, TOTAL_LAPS, tag_to_gp, current_group_id, current_track, track, draw_mode
+    global race_armed, TOTAL_LAPS, tag_to_gp, current_group_id, current_track, track, draw_mode, current_track_glb_url, current_track_name
     cid = f"{ws.remote_address[0]}:{ws.remote_address[1]}"
     print(f"[WS] Connected: {cid}")
     connected_clients.add(ws); stats['ws_clients'] += 1
@@ -2151,6 +2161,8 @@ async def handle_client(ws):
             draw_mode=draw_mode,
             anchors={str(k):{"x":v[0],"y":v[1]} for k,v in ANCHOR_POSITIONS.items()},
             track=current_track.to_dict(),
+            track_glb_url=current_track_glb_url,
+            track_name=current_track_name,
             stats=dict(packets_received=stats['udp_valid'],
                        tags_seen=sorted(list(stats['tags_seen']))))))
         await ws.send(build_state(now))
@@ -2161,6 +2173,20 @@ async def handle_client(ws):
 
                 if mt == 'ping':
                     await ws.send(json.dumps({"type":"pong","timestamp":time.time()}))
+
+                elif mt == 'load_track':
+                    new_glb = (d.get('track_glb_url') or d.get('track_url') or '').strip()
+                    new_name = (d.get('track_name') or '').strip()
+                    if new_glb:
+                        current_track_glb_url = new_glb
+                        current_track_name = new_name
+                        print(f"[TRACK-3D] Broadcasting track_changed: {current_track_name or current_track_glb_url}")
+                        await broadcast(json.dumps(dict(
+                            type="track_changed",
+                            track_glb_url=current_track_glb_url,
+                            track_name=current_track_name,
+                            tournament_id=d.get('tournament_id'),
+                            timestamp=time.time())))
 
                 elif mt == 'admin_start':
                     apply_race_config(d.get('race_config', {}), d.get('total_laps'))
@@ -2180,6 +2206,10 @@ async def handle_client(ws):
                         col_eng.set_car_dims(car_dims)
 
                     track_csv = d.get('track_csv', '')
+                    if d.get('track_glb_url'):
+                        current_track_glb_url = d.get('track_glb_url', '').strip()
+                        current_track_name = (d.get('track_name') or '').strip()
+                        print(f"[TRACK-3D] Armed with GLB: {current_track_name or current_track_glb_url}")
                     if track_csv:
                         td = parse_track_csv(track_csv)
                         if td.is_loaded():
@@ -2329,8 +2359,8 @@ async def main():
     threading.Thread(target=imu_listener, daemon=True, name="IMU").start()
     asyncio.create_task(stats_reporter())
     try:
-        async with websockets.serve(handle_client, "0.0.0.0", WS_PORT):
-            print(f"[WS] ws://0.0.0.0:{WS_PORT}  ready\n✓ READY\n")
+        async with websockets.serve(handle_client, WS_BIND_HOST, WS_PORT):
+            print(f"[WS] ws://{BRIDGE_LAN_IP}:{WS_PORT}/  (listening on {WS_BIND_HOST}:{WS_PORT})\n✓ READY\n")
             await asyncio.Future()
     except OSError as e:
         print(f"✗ Port error: {e}"); running = False

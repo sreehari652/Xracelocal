@@ -1,6 +1,9 @@
 from django.shortcuts import render
 import json
-from django.http import JsonResponse
+import os
+import urllib.request
+from django.conf import settings
+from django.http import JsonResponse, FileResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from asgiref.sync import async_to_sync
@@ -9,6 +12,44 @@ from channels.layers import get_channel_layer
 
 def tag_manager_page(request):
     return render(request, 'race/tag_manager.html')
+
+
+def local_track_fbx(request):
+    """Serve RaceTrack_V7_mockup.fbx (or the newest *.fbx) from the project root."""
+    base_dir = str(settings.BASE_DIR)
+    preferred = os.path.join(base_dir, 'RaceTrack_V7_mockup.fbx')
+    target = preferred if os.path.isfile(preferred) else None
+    if not target:
+        candidates = [
+            os.path.join(base_dir, f)
+            for f in os.listdir(base_dir)
+            if f.lower().endswith('.fbx') and os.path.isfile(os.path.join(base_dir, f))
+        ]
+        if candidates:
+            target = max(candidates, key=os.path.getmtime)
+    if not target:
+        return HttpResponse('No .fbx track file found in project root.', status=404)
+    resp = FileResponse(open(target, 'rb'), content_type='application/octet-stream')
+    resp['Content-Disposition'] = f'inline; filename="{os.path.basename(target)}"'
+    resp['Cache-Control'] = 'public, max-age=300'
+    return resp
+
+
+def track_fbx_proxy(request):
+    """Proxy a remote .fbx download URL to bypass browser CORS restrictions."""
+    url = (request.GET.get('url') or '').strip()
+    if not url or not url.startswith(('https://xraceapi.zyberspace.in/', 'http://xraceapi.zyberspace.in/')):
+        return HttpResponse('Invalid or disallowed URL.', status=400)
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'XRace-Local-Proxy/1.0'})
+        with urllib.request.urlopen(req, timeout=60) as upstream:
+            data = upstream.read()
+        resp = HttpResponse(data, content_type='application/octet-stream')
+        resp['Access-Control-Allow-Origin'] = '*'
+        resp['Cache-Control'] = 'public, max-age=300'
+        return resp
+    except Exception as exc:
+        return HttpResponse(f'Proxy error: {exc}', status=502)
 
 
 # @csrf_exempt
